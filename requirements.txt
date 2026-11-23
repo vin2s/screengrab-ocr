@@ -1,0 +1,7 @@
+PyQt5==5.15.11
+PyAutoGUI==0.9.54
+pytesseract==0.3.13
+pyperclip==1.9.0
+pywin32==311
+requests==2.32.4
+chrome-lens-py @ git+https://github.com/bropines/chrome-lens-py.git

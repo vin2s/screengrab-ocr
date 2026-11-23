@@ -1,0 +1,18 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+
+# Логи и временные файлы
+*.log
+*.tmp
+
+# Локальные артефакты сборки (выкладываются в Releases)
+installer_output/
+*.spec
+
+# IDE
+.vscode/
+.idea/
