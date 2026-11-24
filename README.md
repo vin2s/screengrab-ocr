@@ -19,7 +19,7 @@
 
 ## Быстрый старт
 
-Скачайте установщик из раздела [Releases](../../releases) и запустите его. Программа установится в `C:\Program Files\ScreenGrabOCR`, добавится в автозапуск и сама установит Tesseract OCR через winget.
+Скачайте установщик из раздела [Releases](../../releases) и запустите его. Программа установится в `C:\Program Files\ScreenGrabOCR`, добавится в автозапуск. Tesseract OCR с русским языком уже включён в установщик — ничего额外 ставить не нужно.
 
 После установки иконка появится в трее. Нажмите **Print Screen**, выделите область — под ней появится панель с четырьмя кнопками.
 
@@ -38,11 +38,11 @@
 
 ## Установка из исходников
 
-1. Установите Tesseract OCR:
+1. Tesseract OCR уже лежит в репозитории в папке `tessdata` (языки `rus`, `eng`, `osd`). Для запуска из исходников нужен `tesseract.exe` — либо возьмите его из готового установщика, либо поставьте:
    ```powershell
    winget install --id UB-Mannheim.TesseractOCR
    ```
-   + положите `rus.traineddata`, `eng.traineddata`, `osd.traineddata` в папку `tessdata` рядом со скриптом (русский язык можно скачать [отсюда](https://github.com/tesseract-ocr/tessdata/raw/main/rus.traineddata)).
+   Программа сначала ищет `tesseract.exe` рядом с собой, затем в `C:\Program Files\Tesseract-OCR`.
 
 2. Зависимости:
    ```powershell
@@ -63,7 +63,7 @@ copy app.ico dist\ & copy shutter.wav dist\ & xcopy /E /I /Y tessdata dist\tessd
 "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" installer\setup.iss
 ```
 
-Скрипт установщика — [`installer/setup.iss`](installer/setup.iss): Program Files, автозапуск, тихая установка Tesseract через winget, ярлыки в меню «Пуск».
+Скрипт установщика — [`installer/setup.iss`](installer/setup.iss): Program Files, автозапуск, ярлыки в меню «Пуск». **Tesseract OCR и языковые данные включены в установщик** — внешние winget/интернет не требуются. Программа ищет `tesseract.exe` рядом с собой, затем в системной папке.
 
 ## Структура
 

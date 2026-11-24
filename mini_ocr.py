@@ -99,10 +99,14 @@ except Exception:
     def play_shutter():
         pass
 
-# --- Tesseract ---
-_TESSERACT_WIN = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
-if sys.platform == "win32" and os.path.exists(_TESSERACT_WIN):
-    pytesseract.pytesseract.tesseract_cmd = _TESSERACT_WIN
+# --- Tesseract: сначала ищем bundled-копию рядом с программой, затем системную ---
+_BUNDLED_TESSERACT = os.path.join(_APP_DIR, "tesseract.exe")
+_SYSTEM_TESSERACT = r"C:\Program Files\Tesseract-OCR\tesseract.exe"
+if sys.platform == "win32":
+    if os.path.exists(_BUNDLED_TESSERACT):
+        pytesseract.pytesseract.tesseract_cmd = _BUNDLED_TESSERACT
+    elif os.path.exists(_SYSTEM_TESSERACT):
+        pytesseract.pytesseract.tesseract_cmd = _SYSTEM_TESSERACT
 
 _TESSDATA = os.path.join(_APP_DIR, "tessdata")
 if os.path.isdir(_TESSDATA):

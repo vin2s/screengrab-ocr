@@ -37,6 +37,8 @@ Source: "..\dist\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\app.ico"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\shutter.wav"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\tessdata\*"; DestDir: "{app}\tessdata"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "..\dist\tesseract\tesseract.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\tesseract\*.dll"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; IconFilename: "{app}\app.ico"
@@ -48,24 +50,3 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 
-[Code]
-procedure CurStepChanged(CurStep: TSetupStep);
-var
-  ResultCode: Integer;
-begin
-  if CurStep = ssPostInstall then
-  begin
-    // Тихая установка Tesseract OCR через winget (если ещё не установлен).
-    // Ошибка установки не прерывает установку программы — ошибка только пишется в лог.
-    Log('Проверка/установка Tesseract OCR через winget...');
-    Exec('winget.exe',
-         'install --id UB-Mannheim.TesseractOCR --exact --accept-package-agreements ' +
-         '--accept-source-agreements --silent --disable-interactivity',
-         '', 0, ewWaitUntilTerminated, ResultCode);
-  end;
-end;
-
-procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-begin
-  // Ничего не удаляем из Tesseract: он общий системный компонент.
-end;
