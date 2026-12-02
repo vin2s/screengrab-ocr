@@ -403,6 +403,7 @@ class Controller(QObject):
         self.active = False
         self.overlay = SelectionOverlay()
         self._current_image = None
+        self._frozen_image = None
         self.action_bar = ActionBar(
             self.copy_text, self.copy_screenshot, self.save_screenshot,
             self.google_lens,
@@ -429,6 +430,13 @@ class Controller(QObject):
     def on_snapshot(self):
         print("[mini-ocr] Print Screen", flush=True)
         play_shutter()
+        # Фиксируем экран в момент нажатия — до появления оверлея.
+        # Иначе при выделении движущееся содержимое попадёт в кадр «живым».
+        try:
+            self._frozen_image = pyautogui.screenshot()
+        except Exception as exc:
+            self.sig_notify.emit(f"Ошибка захвата экрана: {exc}", False)
+            return
         self.active = True
         self.action_bar.hide()
         self.start = None
@@ -537,14 +545,14 @@ class Controller(QObject):
             self.overlay.set_end(x, y)
 
     def on_region(self, x, y, w, h):
-        # ВАЖНО: оверлей затемняет экран, поэтому перед захватом его нужно
-        # скрыть — иначе в скриншот попадёт затемнение. После захвата
-        # показываем его снова с зафиксированной рамкой.
-        self.overlay.hide()
-        QApplication.processEvents()
-        time.sleep(0.12)
+        # Берём область из кадра, зафиксированного в момент Print Screen.
+        # Оверлей больше не скрываем и не делает повторный screenshot —
+        # иначе в результат попадёт то, что двигалось во время выделения.
         try:
-            self._current_image = pyautogui.screenshot(region=(x, y, w, h))
+            source = self._frozen_image
+            if source is None:
+                source = pyautogui.screenshot()
+            self._current_image = source.crop((x, y, x + w, y + h))
         except Exception as exc:
             self.sig_notify.emit(f"Ошибка захвата: {exc}", False)
             return
