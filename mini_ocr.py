@@ -25,6 +25,7 @@ from PyQt5.QtWidgets import (
     QApplication, QLabel, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QFileDialog,
     QSystemTrayIcon, QMenu, QAction,
 )
+from editor import ImageEditor
 
 import win32api
 import win32con
@@ -327,7 +328,7 @@ class Toast(QWidget):
 class ActionBar(QWidget):
     """Панель с четырьмя кнопками под выделенной областью."""
 
-    def __init__(self, on_copy_text, on_copy_shot, on_save_shot, on_lens):
+    def __init__(self, on_copy_text, on_copy_shot, on_save_shot, on_lens, on_edit):
         super().__init__()
         self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setStyleSheet(
@@ -343,6 +344,8 @@ class ActionBar(QWidget):
             QPushButton#save:hover { background: #45935c; }
             QPushButton#lens { background: #c5851b; }
             QPushButton#lens:hover { background: #d9992f; }
+            QPushButton#edit { background: #b03a7a; }
+            QPushButton#edit:hover { background: #c94a8c; }
             """
         )
         self.setObjectName("bar")
@@ -368,6 +371,11 @@ class ActionBar(QWidget):
         btn_lens.setObjectName("lens")
         btn_lens.clicked.connect(on_lens)
         row.addWidget(btn_lens)
+
+        btn_edit = QPushButton("✏️ Редактировать")
+        btn_edit.setObjectName("edit")
+        btn_edit.clicked.connect(on_edit)
+        row.addWidget(btn_edit)
 
         self.adjustSize()
 
@@ -404,9 +412,11 @@ class Controller(QObject):
         self.overlay = SelectionOverlay()
         self._current_image = None
         self._frozen_image = None
+        self._current_rect = None
+        self._editor = None
         self.action_bar = ActionBar(
             self.copy_text, self.copy_screenshot, self.save_screenshot,
-            self.google_lens,
+            self.google_lens, self.open_editor,
         )
         self.overlay.cancelled.connect(self.on_cancelled)
         self.selecting = False
@@ -492,7 +502,7 @@ class Controller(QObject):
         self.overlay.unlock()
 
     def _poll_mouse(self):
-        if not self.overlay.isVisible():
+        if not self.overlay.isVisible() or self._editor is not None:
             self.selecting = False
             self._mouse_down = False
             return
@@ -553,11 +563,37 @@ class Controller(QObject):
             if source is None:
                 source = pyautogui.screenshot()
             self._current_image = source.crop((x, y, x + w, y + h))
+            self._current_rect = (x, y, w, h)
         except Exception as exc:
             self.sig_notify.emit(f"Ошибка захвата: {exc}", False)
             return
         self.overlay.lock_region(x, y, w, h)
         self.action_bar.show_near(x, y, w, h)
+
+    def open_editor(self):
+        """Открыть редактор аннотаций для текущего скриншота."""
+        image = self._current_image
+        if image is None:
+            return
+        self.action_bar.hide()
+        self._editor = ImageEditor(image)
+        self._editor.imageReady.connect(self.on_edited)
+        self._editor.show()
+
+    def on_edited(self, image):
+        """Применить размеченное изображение ко всем действиям."""
+        self._editor = None
+        self._current_image = image
+        self.overlay.hide_overlay()
+        rect = self._current_rect
+        if rect:
+            self.action_bar.show_near(*rect)
+        else:
+            screen = QApplication.primaryScreen().availableGeometry()
+            self.action_bar.show_near(
+                screen.left(), screen.top(), screen.width(), screen.height()
+            )
+        self.sig_notify.emit("✓ Изменения применены к скриншоту", True)
 
     def _finish(self):
         self.active = False
