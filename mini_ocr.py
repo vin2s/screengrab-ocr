@@ -13,19 +13,21 @@ import struct
 import sys
 import threading
 import time
+from dataclasses import dataclass
 from ctypes import wintypes
 
 import pyautogui
 import pyperclip
 import pytesseract
 from PIL import Image, ImageEnhance, ImageOps
-from PyQt5.QtCore import Qt, QRect, QTimer, pyqtSignal, QObject
-from PyQt5.QtGui import QColor, QPainter, QPen, QIcon, QPixmap
+from PyQt5.QtCore import Qt, QRect, QPoint, QTimer, pyqtSignal, QObject
+from PyQt5.QtGui import (
+    QColor, QPainter, QPen, QPixmap, QIcon, QFont, QImage, QBrush,
+)
 from PyQt5.QtWidgets import (
     QApplication, QLabel, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QFileDialog,
-    QSystemTrayIcon, QMenu, QAction,
+    QSystemTrayIcon, QMenu, QAction, QInputDialog, QComboBox, QSpinBox,
 )
-from editor import ImageEditor
 
 import win32api
 import win32con
@@ -206,8 +208,87 @@ class KeyboardHookThread(threading.Thread):
         self._hook = None
 
 
+# --- Аннотации для рисования прямо на оверлее ---
+def pil_to_qimage(image):
+    rgb = image.convert("RGB")
+    w, h = rgb.size
+    return QImage(rgb.tobytes(), w, h, QImage.Format_RGB888).copy()
+
+
+def qimage_to_pil(image):
+    image = image.convertToFormat(QImage.Format_RGB888)
+    w, h = image.width(), image.height()
+    ptr = image.constBits()
+    ptr.setsize(image.byteCount())
+    data = bytes(ptr)
+    stride = w * 3
+    rows = b"".join(data[y * image.bytesPerLine(): y * image.bytesPerLine() + stride]
+                    for y in range(h))
+    return Image.frombytes("RGB", (w, h), rows)
+
+
+@dataclass
+class Annotation:
+    tool: str
+    color: QColor
+    width: int
+    points: list = None
+    text: str = ""
+
+    def __post_init__(self):
+        if self.points is None:
+            self.points = []
+
+
+def draw_annotations(painter, annotations, current=None):
+    items = list(annotations)
+    if current is not None:
+        items.append(current)
+    for a in items:
+        if not a.points:
+            continue
+        painter.setPen(QPen(a.color, a.width, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin))
+        painter.setBrush(Qt.NoBrush)
+        p = a.points
+        if a.tool == "pen":
+            if len(p) >= 2:
+                for p1, p2 in zip(p, p[1:]):
+                    painter.drawLine(QPoint(*p1), QPoint(*p2))
+            else:
+                painter.drawPoint(QPoint(*p[0]))
+        elif a.tool == "line":
+            if len(p) >= 2:
+                painter.drawLine(QPoint(*p[0]), QPoint(*p[-1]))
+        elif a.tool in ("rect", "highlight", "ellipse"):
+            r = QRect(min(p[0][0], p[-1][0]), min(p[0][1], p[-1][1]),
+                      abs(p[-1][0] - p[0][0]), abs(p[-1][1] - p[0][1]))
+            if a.tool == "highlight":
+                c = QColor(a.color); c.setAlpha(90)
+                painter.fillRect(r, QBrush(c))
+                painter.setPen(QPen(a.color, max(1, a.width // 2)))
+                painter.drawRect(r)
+            elif a.tool == "rect":
+                painter.drawRect(r)
+            else:
+                painter.drawEllipse(r)
+        elif a.tool == "arrow":
+            if len(p) >= 2:
+                import math
+                s, e = QPoint(*p[0]), QPoint(*p[-1])
+                painter.drawLine(s, e)
+                ang = math.atan2(e.y() - s.y(), e.x() - s.x())
+                size = max(10, a.width * 4)
+                for d in (2.6, -2.6):
+                    painter.drawLine(e, QPoint(int(e.x() - size * math.cos(ang + d)),
+                                               int(e.y() - size * math.sin(ang + d))))
+        elif a.tool == "text":
+            font = QFont(); font.setPointSize(max(12, a.width * 3))
+            painter.setFont(font)
+            painter.drawText(QPoint(*p[0]), a.text)
+
+
 class SelectionOverlay(QWidget):
-    """Полупрозрачный слой: выделение рамкой + подсветка результата."""
+    """Полупрозрачный слой: выделение рамкой + рисование поверх кадра."""
 
     cancelled = pyqtSignal()
 
@@ -220,6 +301,16 @@ class SelectionOverlay(QWidget):
         self.start = None
         self.end = None
         self.locked = False
+        self.draw_mode = False
+        self.image = None       # QImage зафиксированного кадра (весь экран)
+        self.image_rect = None  # QRect области в координатах экрана
+        self.annotations = []
+        self.current = None
+        self.tool = "pen"
+        self.color = QColor("#e63946")
+        self.width = 3
+        self.done_callback = None
+        self.cancel_callback = None
 
     def show_overlay(self):
         self.start = None
@@ -268,7 +359,117 @@ class SelectionOverlay(QWidget):
         self.end = (x, y)
         self.update()
 
+    # --- Рисование прямо на оверлее ---
+    def start_drawing(self, image_qimage, image_rect, done_cb, cancel_cb):
+        self.draw_mode = True
+        self.locked = True
+        self.image = image_qimage
+        self.image_rect = image_rect           # QRect в координатах экрана
+        self.annotations = []
+        self.current = None
+        self.done_callback = done_cb
+        self.cancel_callback = cancel_cb
+        self.setWindowOpacity(1.0)
+        self.setCursor(Qt.CrossCursor)
+        self.showFullScreen()
+        self.raise_()
+        self.setFocus()
+        self.update()
+
+    def stop_drawing(self):
+        self.draw_mode = False
+        self.image = None
+        self.image_rect = None
+        self.annotations = []
+        self.current = None
+        self.close()
+
+    def _local_pos(self, event):
+        """Координаты мыши внутри изображения."""
+        if self.image_rect is None:
+            return (event.pos().x(), event.pos().y())
+        return (event.pos().x() - self.image_rect.left(),
+                event.pos().y() - self.image_rect.top())
+
+    def mousePressEvent(self, event):
+        if not self.draw_mode or event.button() != Qt.LeftButton:
+            return
+        p = self._local_pos(event)
+        if self.tool == "text":
+            text, ok = QInputDialog.getText(self, "Текст", "Подпись:")
+            if ok and text:
+                self.annotations.append(
+                    Annotation("text", self.color, self.width, [p], text)
+                )
+                self.update()
+            return
+        self.current = Annotation(self.tool, self.color, self.width, [p])
+        self.update()
+
+    def mouseMoveEvent(self, event):
+        if not self.draw_mode or self.current is None:
+            return
+        p = self._local_pos(event)
+        if self.current.tool == "pen":
+            if not self.current.points or self.current.points[-1] != p:
+                self.current.points.append(p)
+        else:
+            self.current.points = [self.current.points[0], p]
+        self.update()
+
+    def mouseReleaseEvent(self, event):
+        if not self.draw_mode or event.button() != Qt.LeftButton or self.current is None:
+            return
+        p = self._local_pos(event)
+        if self.current.tool == "pen":
+            if not self.current.points or self.current.points[-1] != p:
+                self.current.points.append(p)
+        else:
+            self.current.points = [self.current.points[0], p]
+        if self.current.points:
+            self.annotations.append(self.current)
+        self.current = None
+        self.update()
+
+    def undo_draw(self):
+        if self.annotations:
+            self.annotations.pop()
+            self.update()
+
+    def clear_draw(self):
+        self.annotations.clear()
+        self.current = None
+        self.update()
+
+    def result_image(self):
+        """Применить аннотации и вернуть QImage области."""
+        if self.image is None:
+            return None
+        out = QImage(self.image.size(), QImage.Format_RGB888)
+        painter = QPainter(out)
+        painter.setRenderHint(QPainter.Antialiasing)
+        painter.drawImage(0, 0, self.image)
+        draw_annotations(painter, self.annotations)
+        painter.end()
+        return out
+
     def paintEvent(self, event):
+        if self.draw_mode:
+            painter = QPainter(self)
+            painter.setRenderHint(QPainter.Antialiasing)
+            # Затемняем всё, кроме области
+            painter.fillRect(self.rect(), QColor(10, 12, 16))
+            if self.image and self.image_rect:
+                painter.drawImage(self.image_rect.topLeft(), self.image)
+                painter.save()
+                painter.translate(self.image_rect.topLeft())
+                draw_annotations(painter, self.annotations, self.current)
+                painter.restore()
+                painter.setPen(QPen(QColor(90, 220, 150), 2, Qt.DashLine))
+                painter.drawRect(self.image_rect)
+            painter.end()
+            return
+
         painter = QPainter(self)
         painter.fillRect(self.rect(), QColor(15, 20, 28))
         painter.setPen(QColor(220, 230, 245))
@@ -299,6 +500,90 @@ class SelectionOverlay(QWidget):
                 r.adjusted(4, 4, -4, -4), Qt.AlignBottom | Qt.AlignRight,
                 f"{r.width()} x {r.height()}",
             )
+
+
+DRAW_TOOLS = [
+    ("pen", "✏️"), ("line", "📏"), ("rect", "▭"), ("ellipse", "◯"),
+    ("arrow", "➡️"), ("highlight", "🟨"), ("text", "🅰"),
+]
+DRAW_COLORS = ["#e63946", "#2ecc71", "#3498db", "#f1c40f",
+               "#ffffff", "#111111", "#f39c12", "#9b59b6"]
+
+
+class DrawBar(QWidget):
+    """Панель инструментов рисования поверх оверлея."""
+
+    def __init__(self, overlay, on_done, on_cancel):
+        super().__init__()
+        self.overlay = overlay
+        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
+        self.setStyleSheet("""
+            QWidget#bar { background: #20262f; border: 1px solid #3a4452;
+                          border-radius: 8px; }
+            QPushButton { background: #2b313b; color: white; border: 1px solid #3a4452;
+                          border-radius: 5px; padding: 5px 8px; font-size: 14px; }
+            QPushButton:checked { background: #2d6cdf; border-color: #5a8ef0; }
+            QPushButton#done { background: #397a4d; }
+            QPushButton#cancel { background: #a33; }
+            QLabel { color: #cfd6e4; }
+        """)
+        self.setObjectName("bar")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 6, 8, 6)
+        row.setSpacing(5)
+
+        self.tool_btns = {}
+        for key, label in DRAW_TOOLS:
+            b = QPushButton(label)
+            b.setCheckable(True)
+            b.setChecked(key == "pen")
+            b.clicked.connect(lambda checked=False, k=key: self._set_tool(k))
+            row.addWidget(b)
+            self.tool_btns[key] = b
+
+        row.addWidget(QLabel("│"))
+        for hexv in DRAW_COLORS:
+            b = QPushButton()
+            b.setFixedSize(22, 22)
+            b.setStyleSheet(f"background: {hexv}; border: 1px solid #666; border-radius: 4px;")
+            b.clicked.connect(lambda checked=False, c=hexv: self._set_color(c))
+            row.addWidget(b)
+
+        row.addWidget(QLabel("│"))
+        self.spin = QSpinBox()
+        self.spin.setRange(1, 20)
+        self.spin.setValue(3)
+        self.spin.valueChanged.connect(self._set_width)
+        row.addWidget(self.spin)
+
+        row.addWidget(QLabel("│"))
+        b = QPushButton("↩"); b.clicked.connect(overlay.undo_draw); row.addWidget(b)
+        b = QPushButton("🗑"); b.clicked.connect(overlay.clear_draw); row.addWidget(b)
+
+        row.addWidget(QLabel("│"))
+        b = QPushButton("✅ Готово"); b.setObjectName("done")
+        b.clicked.connect(on_done); row.addWidget(b)
+        b = QPushButton("❌"); b.setObjectName("cancel")
+        b.clicked.connect(on_cancel); row.addWidget(b)
+        self.adjustSize()
+
+    def _set_tool(self, key):
+        for k, b in self.tool_btns.items():
+            b.setChecked(k == key)
+        self.overlay.tool = key
+
+    def _set_color(self, hexv):
+        self.overlay.color = QColor(hexv)
+
+    def _set_width(self, value):
+        self.overlay.width = value
+
+    def show_at_top(self):
+        screen = QApplication.primaryScreen().availableGeometry()
+        self.adjustSize()
+        self.move(screen.left() + (screen.width() - self.width()) // 2, screen.top() + 8)
+        self.show()
+        self.raise_()
 
 
 class Toast(QWidget):
@@ -413,7 +698,7 @@ class Controller(QObject):
         self._current_image = None
         self._frozen_image = None
         self._current_rect = None
-        self._editor = None
+        self._drawbar = None
         self.action_bar = ActionBar(
             self.copy_text, self.copy_screenshot, self.save_screenshot,
             self.google_lens, self.open_editor,
@@ -502,9 +787,15 @@ class Controller(QObject):
         self.overlay.unlock()
 
     def _poll_mouse(self):
-        if not self.overlay.isVisible() or self._editor is not None:
+        if not self.overlay.isVisible():
             self.selecting = False
             self._mouse_down = False
+            return
+
+        if self.overlay.draw_mode:
+            if win32api.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
+                self.cancel_drawing()
+                time.sleep(0.15)
             return
 
         if self.overlay.locked:
@@ -571,29 +862,45 @@ class Controller(QObject):
         self.action_bar.show_near(x, y, w, h)
 
     def open_editor(self):
-        """Открыть редактор аннотаций для текущего скриншота."""
-        image = self._current_image
-        if image is None:
+        """Начать рисование прямо поверх зафиксированного кадра в оверлее."""
+        if self._current_image is None or self._current_rect is None:
             return
         self.action_bar.hide()
-        self._editor = ImageEditor(image)
-        self._editor.imageReady.connect(self.on_edited)
-        self._editor.show()
+        source = self._frozen_image or pyautogui.screenshot()
+        x, y, w, h = self._current_rect
+        region_qimage = pil_to_qimage(source.crop((x, y, x + w, y + h)))
+        self._drawbar = DrawBar(
+            self.overlay, self.finish_drawing, self.cancel_drawing
+        )
+        self.overlay.start_drawing(
+            region_qimage, QRect(x, y, w, h),
+            self.finish_drawing, self.cancel_drawing,
+        )
+        self._drawbar.show_at_top()
 
-    def on_edited(self, image):
-        """Применить размеченное изображение ко всем действиям."""
-        self._editor = None
-        self._current_image = image
-        self.overlay.hide_overlay()
+    def finish_drawing(self):
+        """Применить рисунок и вернуться к панели действий."""
+        qimg = self.overlay.result_image()
+        if qimg is not None:
+            self._current_image = qimage_to_pil(qimg)
+        if self._drawbar:
+            self._drawbar.hide()
+            self._drawbar = None
+        self.overlay.stop_drawing()
         rect = self._current_rect
         if rect:
             self.action_bar.show_near(*rect)
-        else:
-            screen = QApplication.primaryScreen().availableGeometry()
-            self.action_bar.show_near(
-                screen.left(), screen.top(), screen.width(), screen.height()
-            )
-        self.sig_notify.emit("✓ Изменения применены к скриншоту", True)
+        self.sig_notify.emit("✓ Рисунок применён к скриншоту", True)
+
+    def cancel_drawing(self):
+        """Выйти из режима рисования без изменений."""
+        if self._drawbar:
+            self._drawbar.hide()
+            self._drawbar = None
+        self.overlay.stop_drawing()
+        rect = self._current_rect
+        if rect:
+            self.action_bar.show_near(*rect)
 
     def _finish(self):
         self.active = False
