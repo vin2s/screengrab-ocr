@@ -16,6 +16,3 @@ installer_output/
 # IDE
 .vscode/
 .idea/
-
-# Служебные файлы ZCode
-.zcode/
