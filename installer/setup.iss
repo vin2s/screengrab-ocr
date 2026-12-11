@@ -1,6 +1,6 @@
 ; Inno Setup script for ScreenGrab-OCR
 #define MyAppName "ScreenGrab-OCR"
-#define MyAppVersion "1.0"
+#define MyAppVersion "1.1"
 #define MyAppPublisher "ScreenGrab-OCR"
 #define MyAppExeName "ScreenGrabOCR.exe"
 #define MyAppId "{{7C8B6E4A-3D21-4F9A-B6C2-9E1D5A7F3C80}"

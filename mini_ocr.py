@@ -19,12 +19,14 @@ import pyautogui
 import pyperclip
 import pytesseract
 from PIL import Image, ImageEnhance, ImageOps
-from PyQt5.QtCore import Qt, QRect, QTimer, pyqtSignal, QObject
-from PyQt5.QtGui import QColor, QPainter, QPen, QIcon, QPixmap
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QObject
+from PyQt5.QtGui import QIcon
 from PyQt5.QtWidgets import (
-    QApplication, QLabel, QVBoxLayout, QHBoxLayout, QWidget, QPushButton, QFileDialog,
-    QSystemTrayIcon, QMenu, QAction,
+    QApplication, QLabel, QVBoxLayout, QWidget, QFileDialog,
+    QSystemTrayIcon, QMenu,
 )
+
+from editor_overlay import SelectionEditorOverlay
 
 import win32api
 import win32con
@@ -176,9 +178,11 @@ class KeyboardHookThread(threading.Thread):
                         return 1  # не даём системе сделать свой скриншот
 
                     if vk == VK_C and ctrl and not alt:
-                        if self.controller.active:
-                            self.controller.sig_copy.emit()
-                            return 1
+                        if self.controller.active and not self.controller.is_editing_text():
+                            shift = win32api.GetAsyncKeyState(win32con.VK_SHIFT) & 0x8000
+                            if not shift:
+                                self.controller.sig_copy.emit()
+                                return 1
 
                     if vk == VK_Q and ctrl and alt:
                         self.controller.sig_quit.emit()
@@ -205,101 +209,6 @@ class KeyboardHookThread(threading.Thread):
         self._hook = None
 
 
-class SelectionOverlay(QWidget):
-    """Полупрозрачный слой: выделение рамкой + подсветка результата."""
-
-    cancelled = pyqtSignal()
-
-    def __init__(self):
-        super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setWindowState(Qt.WindowFullScreen)
-        self.setWindowOpacity(0.45)
-        self.setCursor(Qt.CrossCursor)
-        self.start = None
-        self.end = None
-        self.locked = False
-
-    def show_overlay(self):
-        self.start = None
-        self.end = None
-        self.locked = False
-        self.setWindowOpacity(0.45)
-        self.setCursor(Qt.CrossCursor)
-        self.showFullScreen()
-        self.raise_()
-        self.activateWindow()
-        self.setFocus()
-
-    def lock_region(self, x, y, w, h):
-        """Зафиксировать область, оставив подсветку видимой."""
-        self.start = (x, y)
-        self.end = (x + w, y + h)
-        self.locked = True
-        self.setWindowOpacity(0.55)
-        self.setCursor(Qt.ArrowCursor)
-        self.showFullScreen()
-        self.raise_()
-        self.update()
-
-    def unlock(self):
-        self.locked = False
-        self.start = None
-        self.end = None
-        self.setWindowOpacity(0.45)
-        self.setCursor(Qt.CrossCursor)
-        self.showFullScreen()
-        self.raise_()
-        self.update()
-
-    def hide_overlay(self):
-        self.locked = False
-        self.start = None
-        self.end = None
-        self.close()
-
-    def set_start(self, x, y):
-        self.start = (x, y)
-        self.end = (x, y)
-        self.update()
-
-    def set_end(self, x, y):
-        self.end = (x, y)
-        self.update()
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.fillRect(self.rect(), QColor(15, 20, 28))
-        painter.setPen(QColor(220, 230, 245))
-        hint = (
-            "Выберите действие на панели или нажмите Ctrl+C для текста  •  Esc — отмена"
-            if self.locked else
-            "Выделите рамкой область  •  Esc — отмена"
-        )
-        painter.drawText(
-            self.rect().adjusted(0, 20, 0, 0), Qt.AlignHCenter | Qt.AlignTop, hint
-        )
-        if self.start and self.end:
-            r = QRect(
-                min(self.start[0], self.end[0]),
-                min(self.start[1], self.end[1]),
-                abs(self.end[0] - self.start[0]),
-                abs(self.end[1] - self.start[1]),
-            )
-            painter.fillRect(self.rect(), QColor(0, 0, 0, 90))
-            painter.setCompositionMode(QPainter.CompositionMode_Source)
-            painter.fillRect(r, QColor(255, 255, 255, 18))
-            painter.setCompositionMode(QPainter.CompositionMode_SourceOver)
-            # Рамка при выборе всегда видна (чекбокс влияет только на результат)
-            painter.setPen(QPen(QColor(90, 220, 150), 2, Qt.DashLine))
-            painter.drawRect(r)
-            painter.setPen(QColor(255, 255, 255))
-            painter.drawText(
-                r.adjusted(4, 4, -4, -4), Qt.AlignBottom | Qt.AlignRight,
-                f"{r.width()} x {r.height()}",
-            )
-
-
 class Toast(QWidget):
     """Всплывающее уведомление в правом нижнем углу."""
 
@@ -324,145 +233,65 @@ class Toast(QWidget):
         self.move(screen.right() - self.width() - 16, screen.bottom() - self.height() - 16)
 
 
-class ActionBar(QWidget):
-    """Панель с четырьмя кнопками под выделенной областью."""
-
-    def __init__(self, on_copy_text, on_copy_shot, on_save_shot, on_lens):
-        super().__init__()
-        self.setWindowFlags(Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
-        self.setStyleSheet(
-            """
-            QWidget#bar { background: #20262f; border: 1px solid #3a4452;
-                          border-radius: 8px; }
-            QPushButton { background: #2d6cdf; color: white; border: none;
-                          border-radius: 5px; padding: 7px 12px; font-weight: 600; }
-            QPushButton:hover { background: #3a7bef; }
-            QPushButton#copyshot { background: #7a4bb5; }
-            QPushButton#copyshot:hover { background: #8d5cc9; }
-            QPushButton#save { background: #397a4d; }
-            QPushButton#save:hover { background: #45935c; }
-            QPushButton#lens { background: #c5851b; }
-            QPushButton#lens:hover { background: #d9992f; }
-            """
-        )
-        self.setObjectName("bar")
-        row = QHBoxLayout(self)
-        row.setContentsMargins(8, 8, 8, 8)
-        row.setSpacing(8)
-
-        btn_text = QPushButton("📋 Скопировать текст (Ctrl+C)")
-        btn_text.clicked.connect(on_copy_text)
-        row.addWidget(btn_text)
-
-        btn_copyshot = QPushButton("🖼️ Скопировать скриншот")
-        btn_copyshot.setObjectName("copyshot")
-        btn_copyshot.clicked.connect(on_copy_shot)
-        row.addWidget(btn_copyshot)
-
-        btn_save = QPushButton("💾 Сохранить скриншот")
-        btn_save.setObjectName("save")
-        btn_save.clicked.connect(on_save_shot)
-        row.addWidget(btn_save)
-
-        btn_lens = QPushButton("🔍 Поиск в Гугл")
-        btn_lens.setObjectName("lens")
-        btn_lens.clicked.connect(on_lens)
-        row.addWidget(btn_lens)
-
-        self.adjustSize()
-
-    def show_near(self, x, y, w, h):
-        self.adjustSize()
-        screen = QApplication.primaryScreen().availableGeometry()
-        px = x + w // 2 - self.width() // 2
-        px = max(screen.left() + 8, min(px, screen.right() - self.width() - 8))
-        py = y + h + 12
-        if py + self.height() > screen.bottom() - 8:
-            py = max(screen.top() + 8, y - self.height() - 12)
-        self.move(px, py)
-        self.show()
-        self.raise_()
-
-
 class Controller(QObject):
-    """Связывает системный хук и Qt-оверлей."""
+    """Связывает системный хук и Qt-оверлей с редактором."""
 
     sig_snapshot = pyqtSignal()
     sig_full = pyqtSignal()
     sig_select = pyqtSignal()
     sig_copy = pyqtSignal()
     sig_quit = pyqtSignal()
-    sig_show = pyqtSignal()
-    sig_start = pyqtSignal(int, int)
-    sig_region = pyqtSignal(int, int, int, int)
     sig_notify = pyqtSignal(str, bool)
 
     def __init__(self, app):
         super().__init__()
         self.app = app
         self.active = False
-        self.overlay = SelectionOverlay()
-        self._current_image = None
-        self._frozen_image = None
-        self.action_bar = ActionBar(
-            self.copy_text, self.copy_screenshot, self.save_screenshot,
-            self.google_lens,
-        )
+        self.overlay = SelectionEditorOverlay()
+        self.overlay.actionCopyText.connect(self.copy_text)
+        self.overlay.actionCopyShot.connect(self.copy_screenshot)
+        self.overlay.actionSaveShot.connect(self.save_screenshot)
+        self.overlay.actionLens.connect(self.google_lens)
         self.overlay.cancelled.connect(self.on_cancelled)
-        self.selecting = False
-        self.start = None
-        self._mouse_down = False
 
         self.sig_snapshot.connect(self.on_snapshot)
         self.sig_full.connect(self.full_screen)
         self.sig_select.connect(self.select_region)
         self.sig_copy.connect(self.copy_text)
         self.sig_quit.connect(self.quit_app)
-        self.sig_show.connect(self.overlay.show_overlay)
-        self.sig_start.connect(self.overlay.set_start)
-        self.sig_region.connect(self.on_region)
         self.sig_notify.connect(self.notify)
 
-        self.timer = QTimer(self)
-        self.timer.timeout.connect(self._poll_mouse)
-        self.timer.start(16)
+    def is_editing_text(self) -> bool:
+        return self.overlay.is_editing_text()
 
     def on_snapshot(self):
         print("[mini-ocr] Print Screen", flush=True)
         play_shutter()
         # Фиксируем экран в момент нажатия — до появления оверлея.
-        # Иначе при выделении движущееся содержимое попадёт в кадр «живым».
         try:
-            self._frozen_image = pyautogui.screenshot()
+            frozen = pyautogui.screenshot()
         except Exception as exc:
             self.sig_notify.emit(f"Ошибка захвата экрана: {exc}", False)
             return
         self.active = True
-        self.action_bar.hide()
-        self.start = None
-        self.selecting = False
-        self._mouse_down = False
-        self.sig_show.emit()
+        self.overlay.show_with_image(frozen)
 
     def select_region(self):
         """Пункт трея «Выделить область» — то же, что Print Screen."""
         self.on_snapshot()
 
     def full_screen(self):
-        """Пункт трея «Скриншот всего экрана» — сразу захватить и показать панель."""
+        """Пункт трея «Скриншот всего экрана» — сразу открыть редактор на весь экран."""
         print("[mini-ocr] скриншот всего экрана", flush=True)
         play_shutter()
-        self.active = True
-        self.action_bar.hide()
         try:
-            self._current_image = pyautogui.screenshot()
+            frozen = pyautogui.screenshot()
         except Exception as exc:
             self.sig_notify.emit(f"Ошибка захвата: {exc}", False)
             return
-        screen = QApplication.primaryScreen().availableGeometry()
-        self.action_bar.show_near(
-            screen.left(), screen.top(), screen.width(), screen.height()
-        )
+        self.active = True
+        screen = QApplication.primaryScreen().geometry()
+        self.overlay.show_with_image(frozen, initial_rect=screen)
 
     def setup_tray(self):
         icon = QIcon(_ensure_icon())
@@ -488,84 +317,14 @@ class Controller(QObject):
 
     def on_cancelled(self):
         self.active = False
-        self.action_bar.hide()
-        self.overlay.unlock()
-
-    def _poll_mouse(self):
-        if not self.overlay.isVisible():
-            self.selecting = False
-            self._mouse_down = False
-            return
-
-        if self.overlay.locked:
-            if win32api.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
-                self.on_cancelled()
-                time.sleep(0.1)
-                return
-            if win32api.GetAsyncKeyState(win32con.VK_LBUTTON) & 0x8000:
-                x, y = win32api.GetCursorPos()
-                bar = self.action_bar.geometry()
-                if not (bar.left() <= x <= bar.right() and bar.top() <= y <= bar.bottom()):
-                    self.on_cancelled()
-                    time.sleep(0.1)
-            return
-
-        if win32api.GetAsyncKeyState(VK_ESCAPE) & 0x8000:
-            self.active = False
-            self.overlay.hide_overlay()
-            self.selecting = False
-            self._mouse_down = False
-            return
-
-        left = win32api.GetAsyncKeyState(win32con.VK_LBUTTON) & 0x8000
-        x, y = win32api.GetCursorPos()
-
-        if left and not self._mouse_down:
-            self._mouse_down = True
-            self.selecting = True
-            self.start = (x, y)
-            self.sig_start.emit(x, y)
-        elif not left and self._mouse_down and self.selecting:
-            self._mouse_down = False
-            rect = (
-                min(self.start[0], x),
-                min(self.start[1], y),
-                abs(x - self.start[0]),
-                abs(y - self.start[1]),
-            )
-            if rect[2] > 5 and rect[3] > 5:
-                self.overlay.lock_region(*rect)
-                self.sig_region.emit(*rect)
-            else:
-                self.active = False
-                self.overlay.hide_overlay()
-            return
-
-        if self.selecting and self._mouse_down:
-            self.overlay.set_end(x, y)
-
-    def on_region(self, x, y, w, h):
-        # Берём область из кадра, зафиксированного в момент Print Screen.
-        # Оверлей больше не скрываем и не делает повторный screenshot —
-        # иначе в результат попадёт то, что двигалось во время выделения.
-        try:
-            source = self._frozen_image
-            if source is None:
-                source = pyautogui.screenshot()
-            self._current_image = source.crop((x, y, x + w, y + h))
-        except Exception as exc:
-            self.sig_notify.emit(f"Ошибка захвата: {exc}", False)
-            return
-        self.overlay.lock_region(x, y, w, h)
-        self.action_bar.show_near(x, y, w, h)
 
     def _finish(self):
         self.active = False
-        self.action_bar.hide()
         self.overlay.hide_overlay()
 
     def copy_text(self):
-        image = self._current_image
+        # Для OCR берём чистую область без нарисованных пометок
+        image = self.overlay.get_cropped_image(include_annotations=False)
         self._finish()
         if image is None:
             return
@@ -614,8 +373,8 @@ class Controller(QObject):
             win32clipboard.CloseClipboard()
 
     def copy_screenshot(self):
-        """Скопировать скриншот в буфер в нативном формате DIB (CF_DIB)."""
-        image = self._current_image
+        """Скопировать скриншот (с рисунками) в буфер в нативном формате DIB (CF_DIB)."""
+        image = self.overlay.get_cropped_image(include_annotations=True)
         self._finish()
         if image is None:
             return
@@ -633,7 +392,7 @@ class Controller(QObject):
         requests, ссылка остаётся валидной в браузере (проверено: результаты
         действительно находятся).
         """
-        image = self._current_image
+        image = self.overlay.get_cropped_image(include_annotations=True)
         self._finish()
         if image is None:
             return
@@ -665,7 +424,7 @@ class Controller(QObject):
         threading.Thread(target=run, daemon=True).start()
 
     def save_screenshot(self):
-        image = self._current_image
+        image = self.overlay.get_cropped_image(include_annotations=True)
         self._finish()
         if image is None:
             return
@@ -713,7 +472,6 @@ class Controller(QObject):
             pass
         try:
             self.overlay.close()
-            self.action_bar.close()
         except Exception:
             pass
         os._exit(0)
